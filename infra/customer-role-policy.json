@@ -1,0 +1,7 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {"Effect":"Allow","Action":["ec2:DescribeInstances","ec2:DescribeVolumes","ec2:DescribeAddresses","ec2:DescribeTags","rds:DescribeDBInstances","rds:ListTagsForResource","cloudwatch:GetMetricStatistics"],"Resource":"*"},
+    {"Effect":"Allow","Action":["ec2:StopInstances","rds:StopDBInstance","ec2:CreateSnapshot","ec2:DeleteVolume","ec2:ReleaseAddress"],"Resource":"*"}
+  ]
+}

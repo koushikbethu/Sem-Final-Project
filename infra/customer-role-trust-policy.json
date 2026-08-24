@@ -1,0 +1,4 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [{"Effect":"Allow","Principal":{"AWS":"arn:aws:iam::<YOUR_PLATFORM_AWS_ACCOUNT_ID>:role/FinOpsControlPlane"},"Action":"sts:AssumeRole","Condition":{"StringEquals":{"sts:ExternalId":"<YOUR_UNIQUE_EXTERNAL_ID>"}}}]
+}
