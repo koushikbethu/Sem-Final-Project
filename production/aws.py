@@ -21,6 +21,11 @@ def metric(cw, namespace, metric_name, dimensions, days=14):
     data = cw.get_metric_statistics(Namespace=namespace, MetricName=metric_name, Dimensions=dimensions, StartTime=datetime.now(timezone.utc)-timedelta(days=days), EndTime=datetime.now(timezone.utc), Period=86400, Statistics=["Average"])["Datapoints"]
     return sum(x["Average"] for x in data)/len(data) if data else 0.0
 
+def estimated_savings(resource_type: str, instance_type: str | None = None) -> float:
+    # Deliberately conservative defaults. Production deployments should replace these
+    # with a Cost Explorer / pricing integration before reporting realized savings.
+    return {"EC2": 25.0, "RDS": 40.0, "EBS": 8.0, "Elastic IP": 3.6}.get(resource_type, 0.0)
+
 def discover(role_arn: str, region: str) -> list[dict]:
     clients, _ = assumed_clients(role_arn, region); ec2, rds, cw = clients["ec2"], clients["rds"], clients["cloudwatch"]
     out=[]; cutoff=datetime.now(timezone.utc)-timedelta(days=7)
@@ -29,19 +34,20 @@ def discover(role_arn: str, region: str) -> list[dict]:
        for instance in reservation["Instances"]:
         t=tags(instance.get("Tags",[])); cpu=metric(cw,"AWS/EC2","CPUUtilization",[{"Name":"InstanceId","Value":instance["InstanceId"]}]); network=metric(cw,"AWS/EC2","NetworkIn",[{"Name":"InstanceId","Value":instance["InstanceId"]}])+metric(cw,"AWS/EC2","NetworkOut",[{"Name":"InstanceId","Value":instance["InstanceId"]}])
         if cpu < 10 and network < 5*1024*1024:
-          e=env(t); score=risk_score(e); out.append({"aws_id":instance["InstanceId"],"resource_type":"EC2","region":region,"environment":e,"owner":t.get("owner","unassigned"),"status":"running","action":"stop","risk_score":score,"decision":decision(score),"reason":f"CPU {cpu:.2f}% and network {network/1024/1024:.2f} MB/day across 14 days"})
+          e=env(t); owner=t.get("owner","unassigned"); score=risk_score(e, owner_known=owner != "unassigned"); out.append({"aws_id":instance["InstanceId"],"resource_type":"EC2","region":region,"environment":e,"owner":owner,"status":"running","action":"stop","risk_score":score,"decision":decision(score),"estimated_monthly_savings":estimated_savings("EC2", instance.get("InstanceType")),"reason":f"CPU {cpu:.2f}% and network {network/1024/1024:.2f} MB/day across 14 days"})
     for volume in ec2.describe_volumes(Filters=[{"Name":"status","Values":["available"]}])["Volumes"]:
       if volume["CreateTime"] < cutoff:
-        t=tags(volume.get("Tags",[])); e=env(t); score=risk_score(e, irreversible=True, idle_days=8); out.append({"aws_id":volume["VolumeId"],"resource_type":"EBS","region":region,"environment":e,"owner":t.get("owner","unassigned"),"status":"available","action":"snapshot_delete","risk_score":score,"decision":decision(score),"reason":"Unattached EBS volume older than 7 days"})
+        t=tags(volume.get("Tags",[])); e=env(t); owner=t.get("owner","unassigned"); score=risk_score(e, irreversible=True, idle_days=8, owner_known=owner != "unassigned"); out.append({"aws_id":volume["VolumeId"],"resource_type":"EBS","region":region,"environment":e,"owner":owner,"status":"available","action":"snapshot_delete","risk_score":score,"decision":decision(score),"estimated_monthly_savings":estimated_savings("EBS"),"reason":"Unattached EBS volume older than 7 days"})
     for address in ec2.describe_addresses()["Addresses"]:
       if not address.get("AssociationId"):
-        score=risk_score("unknown"); out.append({"aws_id":address["AllocationId"],"resource_type":"Elastic IP","region":region,"environment":"unknown","owner":"unassigned","status":"unassociated","action":"release","risk_score":score,"decision":decision(score),"reason":"Unassociated Elastic IP (age confirmation required before release)"})
+        score=risk_score("unknown", owner_known=False); out.append({"aws_id":address["AllocationId"],"resource_type":"Elastic IP","region":region,"environment":"unknown","owner":"unassigned","status":"unassociated","action":"release","risk_score":score,"decision":decision(score),"estimated_monthly_savings":estimated_savings("Elastic IP"),"reason":"Unassociated Elastic IP (age confirmation required before release)"})
     for db in rds.describe_db_instances()["DBInstances"]:
-      t=tags(db.get("TagList",[])); e=env(t)
+      # RDS DescribeDBInstances does not include tags; fetch them explicitly.
+      t=tags(rds.list_tags_for_resource(ResourceName=db["DBInstanceArn"]).get("TagList",[])); e=env(t)
       if e in ("dev","staging","test"):
         dims=[{"Name":"DBInstanceIdentifier","Value":db["DBInstanceIdentifier"]}]; cpu=metric(cw,"AWS/RDS","CPUUtilization",dims); conns=metric(cw,"AWS/RDS","DatabaseConnections",dims,2)
         if cpu < 5 and conns == 0:
-          score=risk_score(e); out.append({"aws_id":db["DBInstanceIdentifier"],"resource_type":"RDS","region":region,"environment":e,"owner":t.get("owner","unassigned"),"status":db["DBInstanceStatus"],"action":"stop","risk_score":score,"decision":decision(score),"reason":f"CPU {cpu:.2f}% for 14 days and no database connections for 48 hours"})
+          owner=t.get("owner","unassigned"); score=risk_score(e, owner_known=owner != "unassigned"); out.append({"aws_id":db["DBInstanceIdentifier"],"resource_type":"RDS","region":region,"environment":e,"owner":owner,"status":db["DBInstanceStatus"],"action":"stop","risk_score":score,"decision":decision(score),"estimated_monthly_savings":estimated_savings("RDS"),"reason":f"CPU {cpu:.2f}% for 14 days and no database connections for 48 hours"})
     return out
 
 def execute(role_arn: str, resource: dict):
@@ -52,3 +58,10 @@ def execute(role_arn: str, resource: dict):
     elif resource["resource_type"] == "EBS":
       snap=ec2.create_snapshot(VolumeId=resource["aws_id"], Description="Agentic FinOps restore snapshot")["SnapshotId"]; ec2.get_waiter("snapshot_completed").wait(SnapshotIds=[snap]); ec2.delete_volume(VolumeId=resource["aws_id"]); return {"snapshot_id":snap}
     elif resource["resource_type"] == "Elastic IP": ec2.release_address(AllocationId=resource["aws_id"])
+
+def restore(role_arn: str, resource: dict):
+    """Restore only actions with a safe, direct rollback path."""
+    clients,_=assumed_clients(role_arn,resource["region"]); ec2,rds=clients["ec2"],clients["rds"]
+    if resource["resource_type"] == "EC2": ec2.start_instances(InstanceIds=[resource["aws_id"]]); return {"restored":"EC2"}
+    if resource["resource_type"] == "RDS": rds.start_db_instance(DBInstanceIdentifier=resource["aws_id"]); return {"restored":"RDS"}
+    raise PermissionError("This action has no safe automated restore path.")

@@ -1,3 +1,6 @@
 __pycache__/
 finops.db
 *.pyc
+.deps/
+.tmp-spec-render/
+.env

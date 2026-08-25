@@ -2,20 +2,23 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from fastapi import Depends, FastAPI, Header, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.staticfiles import StaticFiles
 from jose import JWTError, jwt
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from .aws import assumed_clients, discover, execute
+from .aws import assumed_clients, discover, execute, restore
 from .config import settings
-from .database import Base, db_session, engine
+from .database import db_session, migrate_schema
 from .models import AuditEvent, Resource, Tenant
+from .notifications import send_approval
+from pathlib import Path
 
 app = FastAPI(title="Agentic FinOps Autopilot", version="1.0.0", docs_url="/docs")
 bearer = HTTPBearer()
 
 @app.on_event("startup")
-def startup(): Base.metadata.create_all(engine)
+def startup(): migrate_schema()
 
 class AwsConnection(BaseModel):
     organization: str = Field(min_length=2, max_length=120)
@@ -29,6 +32,16 @@ def audit(db: Session, tenant_id: str, event: str, actor: str, detail: str, reso
 
 def issue_token(tenant: Tenant) -> str:
     return jwt.encode({"sub":tenant.id,"org":tenant.name,"exp":datetime.now(timezone.utc)+timedelta(hours=8)}, settings.jwt_secret, algorithm="HS256")
+
+def expire_approvals(db: Session, tenant_id: str) -> None:
+    now = datetime.now(timezone.utc)
+    for resource in db.scalars(select(Resource).where(Resource.tenant_id == tenant_id, Resource.approval_status == "pending")).all():
+        expiry = resource.approval_expires_at
+        if expiry and expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=timezone.utc)
+        if expiry and expiry <= now:
+            resource.approval_status = "expired"
+            audit(db, tenant_id, "approval_expired", "finops-agent", "Approval window elapsed", resource.id)
 
 def current_tenant(credentials: HTTPAuthorizationCredentials=Depends(bearer), db: Session=Depends(db_session)) -> Tenant:
     try: data=jwt.decode(credentials.credentials, settings.jwt_secret, algorithms=["HS256"]); tenant=db.get(Tenant,data["sub"])
@@ -68,6 +81,11 @@ def run_scan(tenant: Tenant=Depends(current_tenant), db: Session=Depends(db_sess
             resource=existing
         else:
             resource=Resource(tenant_id=tenant.id, **candidate); db.add(resource); db.flush()
+        if resource.decision == "approval_required" and not resource.executed:
+            resource.approval_status = "pending"
+            resource.approval_expires_at = datetime.now(timezone.utc) + timedelta(hours=settings.approval_ttl_hours)
+            delivery = send_approval(resource.aws_id, resource.owner, resource.reason, resource.estimated_monthly_savings)
+            audit(db,tenant.id,"approval_requested","finops-agent",f"Notification delivery: {delivery}",resource.id)
         audit(db,tenant.id,"candidate_detected","finops-agent",candidate["reason"],resource.id)
         # Auto-execution is intentionally a deployment-level opt-in and never applies to EBS deletion.
         if settings.auto_actions_enabled and resource.decision == "auto_execute" and resource.resource_type != "EBS":
@@ -76,18 +94,64 @@ def run_scan(tenant: Tenant=Depends(current_tenant), db: Session=Depends(db_sess
 
 @app.get("/v1/resources")
 def list_resources(tenant: Tenant=Depends(current_tenant), db: Session=Depends(db_session)):
+    expire_approvals(db, tenant.id); db.commit()
     return db.scalars(select(Resource).where(Resource.tenant_id==tenant.id).order_by(Resource.risk_score.desc())).all()
+
+@app.get("/v1/dashboard")
+def dashboard(tenant: Tenant=Depends(current_tenant), db: Session=Depends(db_session)):
+    expire_approvals(db, tenant.id); db.commit()
+    resources = db.scalars(select(Resource).where(Resource.tenant_id == tenant.id)).all()
+    return {
+        "resources": len(resources),
+        "open_opportunity": round(sum(r.estimated_monthly_savings for r in resources if not r.executed), 2),
+        "realized_monthly_savings": round(sum(r.estimated_monthly_savings for r in resources if r.executed), 2),
+        "pending_approvals": sum(r.approval_status == "pending" for r in resources),
+        "protected": sum(r.decision == "advisory" for r in resources),
+    }
 
 @app.get("/v1/audit-events")
 def list_audit(tenant: Tenant=Depends(current_tenant), db: Session=Depends(db_session)):
     return db.scalars(select(AuditEvent).where(AuditEvent.tenant_id==tenant.id).order_by(AuditEvent.created_at.desc()).limit(100)).all()
 
-@app.post("/v1/approvals/execute")
-def approve_and_execute(body: Approval, tenant: Tenant=Depends(current_tenant), db: Session=Depends(db_session)):
+@app.post("/v1/approvals/{resource_id}/approve")
+def approve_and_execute(resource_id: str, tenant: Tenant=Depends(current_tenant), db: Session=Depends(db_session)):
+    expire_approvals(db, tenant.id)
+    resource=db.get(Resource,resource_id)
+    if not resource or resource.tenant_id != tenant.id: raise HTTPException(404,"Resource not found")
+    if resource.approval_status != "pending": raise HTTPException(409,"Resource does not have a pending approval")
+    try: result=execute(tenant.aws_role_arn,{"aws_id":resource.aws_id,"resource_type":resource.resource_type,"region":resource.region})
+    except PermissionError as exc: raise HTTPException(403,str(exc)) from exc
+    resource.executed=True; resource.executed_at=datetime.now(timezone.utc); resource.approval_status="approved"; resource.rollback_metadata=str(result or {"action":resource.action})
+    audit(db,tenant.id,"approved_action_executed","tenant-approver",str(result or resource.action),resource.id); db.commit()
+    return {"ok":True,"resource_id":resource.id,"result":result}
+
+@app.post("/v1/approvals/{resource_id}/reject")
+def reject_approval(resource_id: str, tenant: Tenant=Depends(current_tenant), db: Session=Depends(db_session)):
+    resource=db.get(Resource,resource_id)
+    if not resource or resource.tenant_id != tenant.id: raise HTTPException(404,"Resource not found")
+    if resource.approval_status != "pending": raise HTTPException(409,"Resource does not have a pending approval")
+    resource.approval_status="rejected"; audit(db,tenant.id,"approval_rejected","tenant-approver","Action rejected",resource.id); db.commit()
+    return {"ok":True,"resource_id":resource.id}
+
+@app.post("/v1/resources/{resource_id}/restore")
+def restore_resource(resource_id: str, tenant: Tenant=Depends(current_tenant), db: Session=Depends(db_session)):
+    resource=db.get(Resource,resource_id)
+    if not resource or resource.tenant_id != tenant.id: raise HTTPException(404,"Resource not found")
+    if not resource.executed: raise HTTPException(409,"Resource has not been actioned")
+    try: result=restore(tenant.aws_role_arn,{"aws_id":resource.aws_id,"resource_type":resource.resource_type,"region":resource.region})
+    except PermissionError as exc: raise HTTPException(409,str(exc)) from exc
+    resource.executed=False; resource.executed_at=None; resource.rollback_metadata=str(result)
+    audit(db,tenant.id,"resource_restored","tenant-approver",str(result),resource.id); db.commit()
+    return {"ok":True,"resource_id":resource.id,"result":result}
+
+@app.post("/v1/approvals/execute", deprecated=True)
+def legacy_approve_and_execute(body: Approval, tenant: Tenant=Depends(current_tenant), db: Session=Depends(db_session)):
     resource=db.get(Resource,body.resource_id)
     if not resource or resource.tenant_id != tenant.id: raise HTTPException(404,"Resource not found")
     if resource.decision != "approval_required": raise HTTPException(409,"This resource does not require approval")
     try: result=execute(tenant.aws_role_arn,{"aws_id":resource.aws_id,"resource_type":resource.resource_type,"region":resource.region})
     except PermissionError as exc: raise HTTPException(403,str(exc)) from exc
-    resource.executed=True; audit(db,tenant.id,"approved_action_executed","human-approver",str(result or resource.action),resource.id); db.commit()
+    resource.executed=True; resource.executed_at=datetime.now(timezone.utc); resource.approval_status="approved"; audit(db,tenant.id,"approved_action_executed","human-approver",str(result or resource.action),resource.id); db.commit()
     return {"ok":True,"resource_id":resource.id,"result":result}
+
+app.mount("/", StaticFiles(directory=Path(__file__).resolve().parent.parent / "web", html=True), name="dashboard")

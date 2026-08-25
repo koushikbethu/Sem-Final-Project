@@ -30,6 +30,10 @@ class Resource(Base):
     reason: Mapped[str] = mapped_column(Text)
     estimated_monthly_savings: Mapped[float] = mapped_column(Float, default=0)
     executed: Mapped[bool] = mapped_column(Boolean, default=False)
+    approval_status: Mapped[str] = mapped_column(String(24), default="not_required")
+    approval_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    executed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    rollback_metadata: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 class AuditEvent(Base):

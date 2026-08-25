@@ -10,6 +10,10 @@ class Settings(BaseSettings):
     setup_key: str = "development-setup-key"
     aws_regions: str = "ap-south-1"
     auto_actions_enabled: bool = False
+    approval_ttl_hours: int = 72
+    slack_webhook_url: str | None = None
+    notification_email_from: str | None = None
+    notification_email_to: str | None = None
 
     @property
     def regions(self) -> list[str]:
