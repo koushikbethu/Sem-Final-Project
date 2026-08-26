@@ -56,8 +56,13 @@ def health(): return {"ok":True,"environment":settings.environment,"actions_enab
 def connect_aws(body: AwsConnection, x_setup_key: str=Header(), db: Session=Depends(db_session)):
     """Validates STS access, stores only the Role ARN, and returns a tenant-scoped session token."""
     if x_setup_key != settings.setup_key: raise HTTPException(401, "Invalid onboarding key")
-    if db.scalar(select(Tenant).where(Tenant.aws_role_arn == body.role_arn)):
-        raise HTTPException(409, "This AWS role is already connected")
+    existing = db.scalar(select(Tenant).where(Tenant.aws_role_arn == body.role_arn))
+    if existing:
+        # Browser tokens deliberately live only in memory. Re-onboarding with the
+        # setup key is therefore the safe way to start a fresh browser session.
+        audit(db, existing.id, "aws_role_reconnected", "tenant-admin", "Fresh browser session token issued")
+        db.commit()
+        return {"tenant_id": existing.id, "access_token": issue_token(existing), "token_type": "bearer", "external_id": settings.aws_external_id}
     try:
         _, principal = assumed_clients(body.role_arn, body.region)
         account_id=body.role_arn.split(":")[4]
